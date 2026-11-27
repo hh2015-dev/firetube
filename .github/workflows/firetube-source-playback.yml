@@ -37,7 +37,7 @@ jobs:
           "$buildtools/apksigner" sign --ks "$RUNNER_TEMP/firetube-ephemeral.jks" --ks-pass pass:testonly --key-pass pass:testonly --out "$RUNNER_TEMP/firetube-emulator.apk" "$RUNNER_TEMP/firetube-aligned.apk"
           "$buildtools/apksigner" verify "$RUNNER_TEMP/firetube-emulator.apk"
           cat > "$RUNNER_TEMP/firetube-playback.py" <<'PY'
-          import os, re, subprocess, time
+          import math, os, re, struct, subprocess, time, wave, xml.etree.ElementTree as ET
           from pathlib import Path
           pkg = 'com.palmerintech.firetube.drivefavoritescounterspreview'
           stage = 'setup'
@@ -46,6 +46,7 @@ jobs:
               return subprocess.check_output(cmd, text=not binary, timeout=25, stderr=subprocess.STDOUT)
           def summary(t):
               with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f: f.write(t + '\n')
+              if t.startswith('- '): print('::notice::'+t[2:], flush=True)
           summary('## FireTube emulator playback — source build, test key, no accounts')
           summary('Not the original signed APK; no Drive, OAuth, upgrade, or handset test.')
           try:
@@ -64,6 +65,46 @@ jobs:
               package_lines=sh('shell','pm','list','packages','-U',pkg).splitlines()
               uid=re.search(r'\buid:(\d+)', '\n'.join(package_lines)).group(1)
               component=pkg+'/com.palmerintech.firetube.ui.MainActivity'
+              def audible():
+                  sessions=sh('shell','dumpsys','media_session')
+                  focus=sh('shell','dumpsys','activity','activities')
+                  audio=sh('shell','dumpsys','audio')
+                  owned=any(re.search(r'(?:^|\W)(?:uid[:=]\s*'+uid+r'\b|u/pid:\s*'+uid+r'/\d+\b)',line,re.I) and re.search(r'\bstarted\b',line,re.I) for line in audio.splitlines())
+                  session=bool(re.search(re.escape(pkg)+r'(?:(?!\n\s*package=).){0,1800}?PlaybackState\s*\{state=3\b',sessions,re.S))
+                  foreground=any(pkg in x for x in focus.splitlines() if 'mResumedActivity' in x or 'topResumedActivity' in x)
+                  return owned,session,foreground
+              def hit(text):
+                  for _ in range(3):
+                      sh('shell','uiautomator','dump','/sdcard/ft-test-window.xml')
+                      ui=ET.fromstring(sh('shell','cat','/sdcard/ft-test-window.xml'))
+                      for node in ui.iter('node'):
+                          if node.attrib.get('text') == text or node.attrib.get('content-desc') == text:
+                              b=[int(s) for s in re.findall(r'\d+',node.attrib['bounds'])]
+                              if len(b)==4 and b[2]>b[0] and b[3]>b[1]:
+                                  sh('shell','input','tap',str((b[0]+b[2])//2),str((b[1]+b[3])//2))
+                                  return True
+                      time.sleep(1)
+                  return False
+              try:
+                  stage='local audio control'
+                  tone=Path(os.environ['RUNNER_TEMP'])/'FireTube Control.wav'
+                  with wave.open(str(tone),'wb') as w:
+                      w.setparams((1,2,8000,0,'NONE','not compressed'))
+                      second=b''.join(struct.pack('<h',int(1800*math.sin(2*math.pi*440*i/8000))) for i in range(8000))
+                      w.writeframes(second*75)
+                  sh('shell','mkdir','-p','/sdcard/Music')
+                  sh('push',str(tone),'/sdcard/Music/FireTubeControl.wav')
+                  sh('shell','am','broadcast','-a','android.intent.action.MEDIA_SCANNER_SCAN_FILE','-d','file:///sdcard/Music/FireTubeControl.wav')
+                  sh('shell','am','start','-W','-n',component)
+                  if not (hit('Library') and hit('On this device') and hit('FireTubeControl')): raise RuntimeError('Local audio control navigation did not complete')
+                  marks=(False,False,False)
+                  for _ in range(5):
+                      marks=audible()
+                      if all(marks): break
+                      time.sleep(2)
+                  summary(f'- Local audio control: audioActive={marks[0]}, sessionPlaying={marks[1]}, FireTubeForeground={marks[2]}.')
+              except Exception as e:
+                  summary('- Local audio control: not verified ('+type(e).__name__+'); this does not count as a YouTube result.')
               samples=[('Theater scene','yGgsJd4_r4k'),('Song (music video)','fJ9rUzIMcZQ'),('Talk (video)','iG9CE55wbtY')]
               passed=0
               for label,vid in samples:
@@ -72,17 +113,13 @@ jobs:
                   sh('shell','am','start','-W','-n',component,'-a','android.intent.action.VIEW','-d','https://www.youtube.com/watch?v='+vid)
                   deadline=time.monotonic()+30
                   ok=False
+                  owned=session=foreground=False
                   while time.monotonic()<deadline:
                       log=sh('logcat','-d','-t','350')
                       if re.search(r'SignInConfirmNotBotException|confirm.{0,20}(not a bot|not a robot)|sign.?in.{0,24}(not a bot|automated)',log,re.I):
                           summary('- ' + label + ': YouTube verification required; no workaround attempted.')
                           raise SystemExit(2)
-                      sessions=sh('shell','dumpsys','media_session')
-                      focus=sh('shell','dumpsys','activity','activities')
-                      audio=sh('shell','dumpsys','audio')
-                      owned=any(re.search(r'(?:^|\W)(?:uid[:=]\s*'+uid+r'\b|u/pid:\s*'+uid+r'/\d+\b)',line,re.I) and re.search(r'\bstarted\b',line,re.I) for line in audio.splitlines())
-                      session=re.search(re.escape(pkg)+r'(?:(?!\n\s*package=).){0,1800}?PlaybackState\s*\{state=3\b',sessions,re.S)
-                      foreground=any(pkg in line for line in focus.splitlines() if 'mResumedActivity' in line or 'topResumedActivity' in line)
+                      owned,session,foreground=audible()
                       if owned and session and foreground:
                           png=sh('exec-out','screencap','-p',binary=True)
                           if not png.startswith(b'\x89PNG\r\n\x1a\n') or len(png)<1024: raise RuntimeError('Invalid screen capture')
@@ -90,7 +127,7 @@ jobs:
                           break
                       time.sleep(2)
                   passed+=ok
-                  summary('- '+label+': '+('FireTube foreground, active audio & playing session observed; screenshot captured.' if ok else 'PLAYBACK NOT VERIFIED within 30 seconds.'))
+                  summary('- '+label+': '+('FireTube foreground, active audio & playing session observed; screenshot captured.' if ok else f'NOT VERIFIED: audioActive={owned}, sessionPlaying={session}, FireTubeForeground={foreground}.'))
               summary(f'- Strict automated playback evidence: {passed}/{len(samples)} (no perceptual audio or pixel-level review).')
               sys_exit = 0 if passed==len(samples) else 1
           except subprocess.CalledProcessError as e:
