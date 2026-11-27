@@ -295,11 +295,11 @@ jobs:
                   try: nodes=ui()
                   except (ET.ParseError,subprocess.CalledProcessError): continue
                   seen=[x for node in nodes for x in label(node) if x]
-              if "Viewing full screen" in seen:
-                  dismiss=next((n for n in nodes if "Got it" in label(n)),None)
-                  if dismiss is not None:
-                      tap(dismiss)
-                      continue
+                  if "Viewing full screen" in seen:
+                      dismiss=next((n for n in nodes if "Got it" in label(n)),None)
+                      if dismiss is not None:
+                          tap(dismiss)
+                          continue
                   for name in names:
                       for node in nodes:
                           match=any((name.casefold() in x.casefold() if contains else name.casefold()==x.casefold()) for x in label(node))
@@ -361,6 +361,7 @@ jobs:
               report(f'NOT VERIFIED: {type(e).__name__}: {str(e)[:1700]}')
               raise
           TEST
+          python3 -m py_compile "$RUNNER_TEMP/firetube-video.py"
       - name: Boot the verified Android image and run FireTube playback cases
         uses: reactivecircus/android-emulator-runner@v2
         with:
