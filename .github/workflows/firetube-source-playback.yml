@@ -80,7 +80,7 @@ jobs:
                       sessions=sh('shell','dumpsys','media_session')
                       focus=sh('shell','dumpsys','activity','activities')
                       audio=sh('shell','dumpsys','audio')
-                      owned=any(re.search(r'(?:^|\W)u?id[:=]\s*'+uid+r'\b',line,re.I) and re.search(r'\bstarted\b',line,re.I) for line in audio.splitlines())
+                      owned=any(re.search(r'(?:^|\W)(?:uid[:=]\s*'+uid+r'\b|u/pid:\s*'+uid+r'/\d+\b)',line,re.I) and re.search(r'\bstarted\b',line,re.I) for line in audio.splitlines())
                       session=re.search(re.escape(pkg)+r'(?:(?!\n\s*package=).){0,1800}?PlaybackState\s*\{state=3\b',sessions,re.S)
                       foreground=any(pkg in line for line in focus.splitlines() if 'mResumedActivity' in line or 'topResumedActivity' in line)
                       if owned and session and foreground:
