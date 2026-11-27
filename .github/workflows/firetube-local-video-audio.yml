@@ -159,6 +159,22 @@ jobs:
                       Button(onClick = { handleVideo(uri) }) { Text("Test video with audio") }
                   }
                   if (videoError) Text""")
+          # Probe only boolean stage data from the native picker in the disposable build.
+          replace("ui/library/LocalAudioScreen.kt",
+              "    val videoPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> handleVideo(uri) }",
+              """    val videoPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+                  android.util.Log.i("FTVideoCase", "picker_callback_has_uri=" + (uri != null))
+                  handleVideo(uri)
+              }""")
+          replace("local/DocumentAudio.kt",
+              '                val name = displayName(uri) ?: "Audio file"',
+              '''                val name = displayName(uri) ?: "Audio file"
+                          if (videoAudio) android.util.Log.i("FTVideoCase",
+                              "video_input_video_mime=" + (mimeType?.startsWith("video/") == true) + " fixture=" + fixture)''')
+          replace("local/DocumentAudio.kt",
+              "                        if (!audio) return@mapNotNull null",
+              """                        android.util.Log.i("FTVideoCase", "video_input_audio_track=" + audio)
+                                  if (!audio) return@mapNotNull null""")
           PATCH
           mkdir -p app/src/debug/assets
           python3 - <<'MEDIA'
@@ -358,14 +374,41 @@ jobs:
               x1,y1,x2,y2=map(int,re.findall(r'\d+',node.get('bounds','')))
               sh('input','tap',str((x1+x2)//2),str((y1+y2)//2))
           def click(names,**kwargs): tap(find(names,**kwargs))
+          def selectable_file(name):
+              # Hit the actual Files row, not a thumbnail or a text label's hit region.
+              sh('uiautomator','dump','/sdcard/ft-test-ui.xml')
+              root=ET.fromstring(adb('exec-out','cat','/sdcard/ft-test-ui.xml'))
+              parent={child:node for node in root.iter() for child in node}
+              for node in root.iter('node'):
+                  if not any(name.casefold()==v.casefold() for v in label(node)):
+                      continue
+                  row=node
+                  while row is not None:
+                      if row.get('clickable')=='true' and row.get('enabled')=='true':
+                          if len(re.findall(r'\d+',row.get('bounds','')))==4: return row
+                      row=parent.get(row)
+              raise AssertionError('Matching DocumentsUI file row was not clickable')
+          
           def pick(name):
               click('Listen to video audio')
               n=find(name,deadline=7,contains=True,no_fail=True)
               if n is None:
                   click(['Show roots','Open navigation drawer','Show root menu','Browse'])
                   click(['Downloads','Download'])
-                  n=find(name,contains=True)
-              tap(n)
+                  find(name,contains=True)
+              tap(selectable_file(name))
+              report(f'Android Files: tapped enabled row for {name}.')
+              for _ in range(3):
+                  if 'picker_callback_has_uri=' in logs().split('video_queued')[-1] and name=='FT-no-track.mp4': break
+                  rows=ui()
+                  open_buttons=[x for x in rows if x.get('clickable')=='true' and x.get('enabled')=='true'
+                      and any(v.casefold() in ('open','select') for v in label(x))
+                      and x.get('package','').endswith('documentsui')]
+                  if len(open_buttons)==1:
+                      tap(open_buttons[0])
+                      report('Android Files: confirmed the explicit enabled Open/Select control.')
+                      break
+                  if any(x.get('package','')==PKG for x in rows): break
           def logs(): return adb('logcat','-d','-s','FTVideoCase:I','*:S')
           def waitmark(text,seconds=25):
               end=time.monotonic()+seconds
@@ -422,6 +465,10 @@ jobs:
               try:
                   measure(uid,'Android Files path',pick,use_app_fixture=False)
               except (AssertionError, subprocess.CalledProcessError, subprocess.TimeoutExpired, ET.ParseError) as err:
+                  markers=re.findall(r'(?:picker_callback_has_uri|video_input_video_mime|video_input_audio_track|fixture)=(?:true|false)',logs())
+                  resumed=next((re.search(r'\b([A-Za-z][\w.]+)/(?:[.\w$]+)',ln) for ln in sh('dumpsys','activity','activities').splitlines()
+                       if 'topResumedActivity' in ln),None)
+                  report('Android Files stages: '+(','.join(markers) or 'no callback or media stages')+'; foreground='+(resumed[1] if resumed else 'unknown'))
                   raise RouteUnverified(f'{type(err).__name__}: {str(err)[:370]}') from err
           
           def recover(uid):
