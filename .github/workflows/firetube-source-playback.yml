@@ -19,7 +19,17 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-      - name: Build candidate from the exact version 217 source without private signing inputs
+      - name: Add exception-type tracing in this disposable checkout only
+        run: |
+          python3 - <<'TRACE'
+          from pathlib import Path
+          root=Path('app/src/main/kotlin/com/palmerintech/firetube/ui/FireTubeRoot.kt')
+          s=root.read_text()
+          needle='} catch (e: Exception) {\n    null\n}\n'
+          assert s.count(needle)==1
+          root.write_text(s.replace(needle,'} catch (e: Exception) {\n    android.util.Log.i("FTSmoke", generateSequence<Throwable>(e) { it.cause }.take(5).joinToString(",") { it.javaClass.simpleName })\n    null\n}\n'))
+          TRACE
+      - name: Build version 217 source with test-only tracing and without private signing inputs
         run: ./gradlew :app:assembleDebug -PcountersUnsignedCompilation=true --no-daemon
       - name: Prepare a disposable emulator-only signed copy and test script
         shell: bash
@@ -96,7 +106,12 @@ jobs:
                   sh('push',str(tone),'/sdcard/Music/FireTubeControl.wav')
                   sh('shell','am','broadcast','-a','android.intent.action.MEDIA_SCANNER_SCAN_FILE','-d','file:///sdcard/Music/FireTubeControl.wav')
                   sh('shell','am','start','-W','-n',component)
-                  if not (hit('Library') and hit('On this device') and hit('FireTubeControl')): raise RuntimeError('Local audio control navigation did not complete')
+                  sh('shell','pm','grant',pkg,'android.permission.READ_MEDIA_AUDIO')
+                  lib=hit('Library')
+                  device=lib and hit('On this device')
+                  track=device and (hit('FireTubeControl') or hit('FireTubeControl.wav'))
+                  summary(f'- Local navigation: Library={lib}, OnThisDevice={device}, toneFound={track}.')
+                  if not track: raise RuntimeError('Local audio control navigation did not complete')
                   marks=(False,False,False)
                   for _ in range(5):
                       marks=audible()
@@ -110,6 +125,8 @@ jobs:
               for label,vid in samples:
                   stage=label
                   sh('shell','am','force-stop',pkg)
+                  sh('shell','am','start','-W','-n',component)
+                  sh('logcat','-c')
                   sh('shell','am','start','-W','-n',component,'-a','android.intent.action.VIEW','-d','https://www.youtube.com/watch?v='+vid)
                   deadline=time.monotonic()+30
                   ok=False
@@ -127,6 +144,9 @@ jobs:
                           break
                       time.sleep(2)
                   passed+=ok
+                  diagnostic=sh('logcat','-d','-s','FTSmoke:I','*:S')
+                  types=[m.group(1) for ln in diagnostic.splitlines() if (m:=re.search(r'FTSmoke\s*:\s*([A-Za-z][A-Za-z0-9_]*(?:,[A-Za-z][A-Za-z0-9_]*){0,4})\s*$',ln))]
+                  if types: summary('- '+label+' safe error types: '+','.join(dict.fromkeys(types))[:250]+'.')
                   summary('- '+label+': '+('FireTube foreground, active audio & playing session observed; screenshot captured.' if ok else f'NOT VERIFIED: audioActive={owned}, sessionPlaying={session}, FireTubeForeground={foreground}.'))
               summary(f'- Strict automated playback evidence: {passed}/{len(samples)} (no perceptual audio or pixel-level review).')
               sys_exit = 0 if passed==len(samples) else 1
