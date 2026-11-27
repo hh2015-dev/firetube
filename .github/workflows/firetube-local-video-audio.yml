@@ -295,6 +295,11 @@ jobs:
                   try: nodes=ui()
                   except (ET.ParseError,subprocess.CalledProcessError): continue
                   seen=[x for node in nodes for x in label(node) if x]
+              if "Viewing full screen" in seen:
+                  dismiss=next((n for n in nodes if "Got it" in label(n)),None)
+                  if dismiss is not None:
+                      tap(dismiss)
+                      continue
                   for name in names:
                       for node in nodes:
                           match=any((name.casefold() in x.casefold() if contains else name.casefold()==x.casefold()) for x in label(node))
@@ -352,6 +357,7 @@ jobs:
           try:
               main()
           except Exception as e:
+              print(logs()[-5000:],flush=True)
               report(f'NOT VERIFIED: {type(e).__name__}: {str(e)[:1700]}')
               raise
           TEST
