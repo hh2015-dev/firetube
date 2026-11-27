@@ -17,6 +17,24 @@ jobs:
           test -c /dev/kvm
           sudo chown "$USER" /dev/kvm
           test -r /dev/kvm && test -w /dev/kvm
+      - name: Prepare one readiness script with persistent Bash state
+        run: |
+          cat > /tmp/firetube-readiness.sh <<'FIRETUBE_CHECK'
+          set -euo pipefail
+          mapfile -t devices < <(adb devices | awk '$2=="device" {print $1}')
+          test "${#devices[@]}" -eq 1
+          serial="${devices[0]}"
+          [[ "$serial" =~ ^emulator-[0-9]+$ ]]
+          test "$(adb -s "$serial" shell getprop ro.kernel.qemu | tr -d '\r')" = 1
+          test "$(adb -s "$serial" shell getprop sys.boot_completed | tr -d '\r')" = 1
+          adb -s "$serial" shell pm path com.google.android.gms
+          adb -s "$serial" shell pm path com.android.vending
+          adb -s "$serial" shell am start -W -a android.settings.SETTINGS | tee /tmp/firetube-settings-start.txt
+          grep -q 'Status: ok' /tmp/firetube-settings-start.txt
+          adb -s "$serial" exec-out screencap -p >/tmp/firetube-readiness.png
+          python3 -c 'from pathlib import Path; p=Path("/tmp/firetube-readiness.png").read_bytes(); assert p.startswith(bytes.fromhex("89504e470d0a1a0a")) and len(p)>1024'
+          echo 'Android emulator, Play Services, Settings launch and screenshot: PASS. FireTube and Drive not tested in this job.'
+          FIRETUBE_CHECK
       - name: Boot disposable Android and verify Google Play and screen capture
         uses: reactivecircus/android-emulator-runner@v2
         with:
@@ -26,18 +44,4 @@ jobs:
           profile: pixel_6
           emulator-boot-timeout: 600
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -no-boot-anim -camera-back none -camera-front none
-          script: |
-            set -euo pipefail
-            mapfile -t devices < <(adb devices | awk '$2=="device" {print $1}')
-            test "${#devices[@]}" -eq 1
-            serial="${devices[0]}"
-            [[ "$serial" =~ ^emulator-[0-9]+$ ]]
-            test "$(adb -s "$serial" shell getprop ro.kernel.qemu | tr -d '\r')" = 1
-            test "$(adb -s "$serial" shell getprop sys.boot_completed | tr -d '\r')" = 1
-            adb -s "$serial" shell pm path com.google.android.gms
-            adb -s "$serial" shell pm path com.android.vending
-            adb -s "$serial" shell am start -W -a android.settings.SETTINGS | tee /tmp/firetube-settings-start.txt
-            grep -q 'Status: ok' /tmp/firetube-settings-start.txt
-            adb -s "$serial" exec-out screencap -p >/tmp/firetube-readiness.png
-            python3 -c 'from pathlib import Path; p=Path("/tmp/firetube-readiness.png").read_bytes(); assert p.startswith(bytes.fromhex("89504e470d0a1a0a")) and len(p)>1024'
-            echo 'Android emulator, Play Services, Settings launch and screenshot: PASS. FireTube and Drive not tested in this job.'
+          script: bash /tmp/firetube-readiness.sh
