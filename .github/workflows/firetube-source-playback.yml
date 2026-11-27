@@ -28,6 +28,42 @@ jobs:
           needle='} catch (e: Exception) {\n    null\n}\n'
           assert s.count(needle)==1
           root.write_text(s.replace(needle,'} catch (e: Exception) {\n    android.util.Log.i("FTSmoke", generateSequence<Throwable>(e) { it.cause }.take(5).joinToString(",") { it.javaClass.simpleName })\n    null\n}\n'))
+          s=root.read_text()
+          needle='            if (link == MainActivity.OPEN_PLAYER) {'
+          assert s.count(needle)==1
+          hook='''            if (link == "firetube-test:local-control") {
+                  try {
+                      val ctx = nav.context
+                      val resolver = ctx.contentResolver
+                      val values = android.content.ContentValues().apply {
+                          put(android.provider.MediaStore.Audio.Media.DISPLAY_NAME, "FireTubeControl.wav")
+                          put(android.provider.MediaStore.Audio.Media.MIME_TYPE, "audio/wav")
+                          put(android.provider.MediaStore.Audio.Media.RELATIVE_PATH, "Music/")
+                          put(android.provider.MediaStore.Audio.Media.IS_PENDING, 1)
+                      }
+                      val uri = checkNotNull(resolver.insert(android.provider.MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, values))
+                      ctx.assets.open("ft_control.wav").use { input ->
+                          checkNotNull(resolver.openOutputStream(uri)).use { output -> input.copyTo(output) }
+                      }
+                      val ready = android.content.ContentValues().apply {
+                          put(android.provider.MediaStore.Audio.Media.IS_PENDING, 0)
+                      }
+                      check(resolver.update(uri, ready, null, null) == 1)
+                      val track = container.localAudio.scan().single { it.fileName == "FireTubeControl.wav" }
+                      android.util.Log.i("FTSmoke", "LocalFixtureReady")
+                      container.player.play(listOf(track))
+                  } catch (e: Exception) {
+                      android.util.Log.i("FTSmoke", "LocalFixtureError," + e.javaClass.simpleName)
+                  }
+              } else if (link == MainActivity.OPEN_PLAYER) {'''
+          root.write_text(s.replace(needle,hook))
+          import math, struct, wave
+          assets=Path('app/src/debug/assets')
+          assets.mkdir(parents=True,exist_ok=True)
+          with wave.open(str(assets/'ft_control.wav'),'wb') as w:
+              w.setparams((1,2,8000,0,'NONE','not compressed'))
+              second=b''.join(struct.pack('<h',int(1800*math.sin(2*math.pi*440*i/8000))) for i in range(8000))
+              w.writeframes(second*75)
           TRACE
       - name: Build version 217 source with test-only tracing and without private signing inputs
         run: ./gradlew :app:assembleDebug -PcountersUnsignedCompilation=true --no-daemon
@@ -47,7 +83,7 @@ jobs:
           "$buildtools/apksigner" sign --ks "$RUNNER_TEMP/firetube-ephemeral.jks" --ks-pass pass:testonly --key-pass pass:testonly --out "$RUNNER_TEMP/firetube-emulator.apk" "$RUNNER_TEMP/firetube-aligned.apk"
           "$buildtools/apksigner" verify "$RUNNER_TEMP/firetube-emulator.apk"
           cat > "$RUNNER_TEMP/firetube-playback.py" <<'PY'
-          import math, os, re, struct, subprocess, time, wave, xml.etree.ElementTree as ET
+          import os, re, subprocess, time, urllib.error, urllib.parse, urllib.request
           from pathlib import Path
           pkg = 'com.palmerintech.firetube.drivefavoritescounterspreview'
           stage = 'setup'
@@ -83,47 +119,33 @@ jobs:
                   session=bool(re.search(re.escape(pkg)+r'(?:(?!\n\s*package=).){0,1800}?PlaybackState\s*\{state=3\b',sessions,re.S))
                   foreground=any(pkg in x for x in focus.splitlines() if 'mResumedActivity' in x or 'topResumedActivity' in x)
                   return owned,session,foreground
-              def hit(text):
-                  for _ in range(3):
-                      sh('shell','uiautomator','dump','/sdcard/ft-test-window.xml')
-                      ui=ET.fromstring(sh('shell','cat','/sdcard/ft-test-window.xml'))
-                      for node in ui.iter('node'):
-                          if node.attrib.get('text') == text or node.attrib.get('content-desc') == text:
-                              b=[int(s) for s in re.findall(r'\d+',node.attrib['bounds'])]
-                              if len(b)==4 and b[2]>b[0] and b[3]>b[1]:
-                                  sh('shell','input','tap',str((b[0]+b[2])//2),str((b[1]+b[3])//2))
-                                  return True
-                      time.sleep(1)
-                  return False
               try:
                   stage='local audio control'
-                  tone=Path(os.environ['RUNNER_TEMP'])/'FireTube Control.wav'
-                  with wave.open(str(tone),'wb') as w:
-                      w.setparams((1,2,8000,0,'NONE','not compressed'))
-                      second=b''.join(struct.pack('<h',int(1800*math.sin(2*math.pi*440*i/8000))) for i in range(8000))
-                      w.writeframes(second*75)
-                  sh('shell','mkdir','-p','/sdcard/Music')
-                  sh('push',str(tone),'/sdcard/Music/FireTubeControl.wav')
-                  sh('shell','am','broadcast','-a','android.intent.action.MEDIA_SCANNER_SCAN_FILE','-d','file:///sdcard/Music/FireTubeControl.wav')
-                  sh('shell','am','start','-W','-n',component)
                   sh('shell','pm','grant',pkg,'android.permission.READ_MEDIA_AUDIO')
-                  lib=hit('Library')
-                  device=lib and hit('On this device')
-                  track=device and (hit('FireTubeControl') or hit('FireTubeControl.wav'))
-                  summary(f'- Local navigation: Library={lib}, OnThisDevice={device}, toneFound={track}.')
-                  if not track: raise RuntimeError('Local audio control navigation did not complete')
+                  sh('shell','am','start','-W','-n',component,'-a','android.intent.action.VIEW','-d','firetube-test:local-control')
                   marks=(False,False,False)
-                  for _ in range(5):
+                  for _ in range(9):
                       marks=audible()
                       if all(marks): break
                       time.sleep(2)
-                  summary(f'- Local audio control: audioActive={marks[0]}, sessionPlaying={marks[1]}, FireTubeForeground={marks[2]}.')
+                  logs=sh('logcat','-d','-s','FTSmoke:I','*:S')
+                  err=re.search(r'LocalFixtureError,([A-Za-z][A-Za-z0-9_]*)',logs)
+                  summary(f'- Local audio control: fixtureIndexed={"LocalFixtureReady" in logs}, audioActive={marks[0]}, sessionPlaying={marks[1]}, FireTubeForeground={marks[2]}, error={err.group(1) if err else "none"}.')
               except Exception as e:
                   summary('- Local audio control: not verified ('+type(e).__name__+'); this does not count as a YouTube result.')
+              def metadata_status(vid):
+                  uri='https://www.youtube.com/oembed?'+urllib.parse.urlencode({'url':'https://www.youtube.com/watch?v='+vid,'format':'json'})
+                  try:
+                      with urllib.request.urlopen(uri,timeout=8) as r: return str(r.status)
+                  except urllib.error.HTTPError as e:
+                      return str(e.code)
+                  except (urllib.error.URLError, TimeoutError):
+                      return 'network_error'
               samples=[('Theater scene','yGgsJd4_r4k'),('Song (music video)','fJ9rUzIMcZQ'),('Talk (video)','iG9CE55wbtY')]
               passed=0
               for label,vid in samples:
                   stage=label
+                  summary('- '+label+' public metadata HTTP: '+metadata_status(vid)+'. Metadata does not prove playback.')
                   sh('shell','am','force-stop',pkg)
                   sh('shell','am','start','-W','-n',component)
                   sh('logcat','-c')
