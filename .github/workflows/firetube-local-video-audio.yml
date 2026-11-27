@@ -425,8 +425,27 @@ jobs:
               assert f'package:{PKG}' not in sh('pm','list','packages').splitlines()
               adb('install','-g',str(Path(os.environ['RUNNER_TEMP'])/'firetube-emulator.apk'))
               uid=re.search(r'\buid:(\d+)',sh('pm','list','packages','-U',PKG)).group(1)
-              sh('am','start','-W','-n',COMPONENT,'-a','android.intent.action.VIEW','-d','firetube-test:video-fixtures')
-              waitmark('fixtures_ready')
+              sh('input','keyevent','KEYCODE_WAKEUP')
+              sh('wm','dismiss-keyguard')
+              boot=sh('am','start','-W','-n',COMPONENT)
+              report('Startup: basic app launch='+('OK' if 'Status: ok' in boot else 'not confirmed'))
+              end=time.monotonic()+24
+              while time.monotonic()<end:
+                  states=sh('dumpsys','activity','activities')
+                  if any(PKG in line for line in states.splitlines() if 'mResumedActivity' in line or 'topResumedActivity' in line):
+                      break
+                  time.sleep(1)
+              else: raise AssertionError('FireTube did not reach Android foreground before fixture setup')
+              result=sh('am','start','-W','-n',COMPONENT,'-a','android.intent.action.VIEW','-d','firetube-test:video-fixtures')
+              report('Startup: explicit fixture intent='+('OK' if 'Status: ok' in result else 'not confirmed'))
+              try:
+                  waitmark('fixtures_ready',seconds=50)
+              except AssertionError:
+                  info=adb('logcat','-d','-s','AndroidRuntime:E','FTVideoCase:I','*:S')
+                  for line in info.splitlines():
+                      if ('AndroidRuntime' in line and any(x in line for x in (PKG,'Exception','FATAL EXCEPTION'))) or 'FTVideoCase' in line:
+                          print(line[:500])
+                  raise
               report('Test build installed on one isolated Android emulator; two generated MP4 controls imported to test Downloads.')
               return uid
           
