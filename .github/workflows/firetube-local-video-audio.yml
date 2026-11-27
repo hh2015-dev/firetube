@@ -1,0 +1,229 @@
+name: FireTube isolated MP4 audio verification
+on:
+  push:
+    branches: [test/drive-offline-upgrade-regression-20261102]
+    paths: ['.github/workflows/firetube-local-video-audio.yml']
+permissions:
+  contents: read
+jobs:
+  playback:
+    if: github.repository == 'hh2015-dev/firetube' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 24
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: b32b5455cd9a944094ea2a5068746ad722931f6d
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Add disposable File picker entry point and generated controls
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PATCH'
+          from pathlib import Path
+          root=Path("app/src/main/kotlin/com/palmerintech/firetube")
+          def replace(path, old, new):
+              file=root/path
+              text=file.read_text()
+              assert text.count(old)==1,(path,old)
+              file.write_text(text.replace(old,new))
+          replace("local/DocumentAudio.kt",
+              "suspend fun importSelected(uris: List<Uri>): List<Track>",
+              "suspend fun importSelected(uris: List<Uri>, videoAudio: Boolean = false): List<Track>")
+          replace("local/DocumentAudio.kt",
+              "                if (!supportsAudio(mimeType, name)) return@mapNotNull null",
+              """                if (videoAudio) {
+                              if (mimeType?.startsWith("video/") != true) return@mapNotNull null
+                              val media = android.media.MediaExtractor()
+                              try {
+                                  media.setDataSource(context, uri, null)
+                                  val audio = (0 until media.trackCount).any {
+                                      media.getTrackFormat(it).getString(android.media.MediaFormat.KEY_MIME)
+                                          ?.startsWith("audio/") == true
+                                  }
+                                  if (!audio) return@mapNotNull null
+                              } finally { media.release() }
+                          } else if (!supportsAudio(mimeType, name)) return@mapNotNull null""")
+          replace("ui/library/LocalAudioScreen.kt",
+              "    LifecycleResumeEffect(Unit)",
+              """    var videoError by remember { mutableStateOf(false) }
+              val videoPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+                  if (uri != null) scope.launch {
+                      videoError = false
+                      val tracks = try { container.documentAudio.importSelected(listOf(uri), videoAudio = true) }
+                          catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                          catch (_: Exception) { emptyList() }
+                      if (tracks.isEmpty()) {
+                          videoError = true
+                          android.util.Log.i("FTVideoCase", "video_rejected")
+                      } else {
+                          container.library.saveTracks(tracks)
+                          container.player.play(tracks)
+                          android.util.Log.i("FTVideoCase", "video_queued")
+                      }
+                  }
+              }
+              LifecycleResumeEffect(Unit)""")
+          replace("ui/library/LocalAudioScreen.kt",
+              "        Text(stringResource(R.string.document_audio_hint)",
+              """        Button(onClick = { videoPicker.launch(arrayOf("video/mp4")) },
+                      modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+                      Text("Listen to video audio")
+                  }
+                  if (videoError) Text("Video has no readable audio track",
+                      modifier = Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.error)
+                  Text(stringResource(R.string.document_audio_hint)""")
+          replace("player/PlaybackService.kt","        player = if (container.castAvailable) {",
+              """        exoPlayer.addListener(object : androidx.media3.common.Player.Listener {
+                      override fun onTracksChanged(tracks: androidx.media3.common.Tracks) {
+                          val audio = tracks.isTypeSelected(C.TRACK_TYPE_AUDIO)
+                          val video = tracks.isTypeSelected(C.TRACK_TYPE_VIDEO)
+                          if (audio || video) android.util.Log.i("FTVideoCase", "tracks audio=$audio video=$video")
+                      }
+                  })
+                  player = if (container.castAvailable) {""")
+          replace("ui/FireTubeRoot.kt","            if (link == MainActivity.OPEN_PLAYER) {",
+              """            if (link == "firetube-test:video-fixtures") {
+                          withContext(kotlinx.coroutines.Dispatchers.IO) {
+                              val ctx = nav.context
+                              val resolver = ctx.contentResolver
+                              val downloads = android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI
+                              for (name in listOf("FT-audible.mp4", "FT-no-track.mp4")) {
+                                  val values = android.content.ContentValues().apply {
+                                      put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, name)
+                                      put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
+                                      put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, "Download/")
+                                      put(android.provider.MediaStore.MediaColumns.IS_PENDING, 1)
+                                  }
+                                  val uri = checkNotNull(resolver.insert(downloads, values))
+                                  ctx.assets.open(name).use { source ->
+                                      checkNotNull(resolver.openOutputStream(uri)).use { source.copyTo(it) }
+                                  }
+                                  values.clear()
+                                  values.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 0)
+                                  check(resolver.update(uri, values, null, null) == 1)
+                              }
+                              android.util.Log.i("FTVideoCase", "fixtures_ready")
+                          }
+                      } else if (link == MainActivity.OPEN_PLAYER) {""".replace("withContext(kotlinx","kotlinx.coroutines.withContext(kotlinx"))
+          PATCH
+          mkdir -p app/src/debug/assets
+          ffmpeg -nostdin -v error -f lavfi -i 'color=c=red:size=160x90:rate=8:duration=85' -f lavfi -i 'sine=frequency=440:duration=85' -c:v libx264 -pix_fmt yuv420p -c:a aac -movflags +faststart app/src/debug/assets/FT-audible.mp4
+          ffmpeg -nostdin -v error -f lavfi -i 'color=c=green:size=160x90:rate=8:duration=20' -c:v libx264 -pix_fmt yuv420p -an -movflags +faststart app/src/debug/assets/FT-no-track.mp4
+          test "$(ffprobe -v error -select_streams a -show_entries stream=codec_type -of csv=p=0 app/src/debug/assets/FT-audible.mp4)" = audio
+          test -z "$(ffprobe -v error -select_streams a -show_entries stream=codec_type -of csv=p=0 app/src/debug/assets/FT-no-track.mp4)"
+      - name: Build version 217 source with disposable MP4 test entry point and without private signing inputs
+        run: ./gradlew :app:assembleDebug -PcountersUnsignedCompilation=true --no-daemon
+      - name: Prepare a disposable emulator-only signed copy and test script
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test -c /dev/kvm
+          sudo chown "$USER" /dev/kvm
+          buildtools="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)"
+          apk="$(find app/build/outputs/apk/debug -maxdepth 1 -name '*.apk' -type f)"
+          test -f "$apk"
+          test ! -f app/google-services.json
+          keytool -genkeypair -keystore "$RUNNER_TEMP/firetube-ephemeral.jks" -storepass testonly -keypass testonly -alias testonly -keyalg RSA -keysize 2048 -validity 2 -dname "CN=Emulator Only"
+          "$buildtools/zipalign" -f 4 "$apk" "$RUNNER_TEMP/firetube-aligned.apk"
+          "$buildtools/apksigner" sign --ks "$RUNNER_TEMP/firetube-ephemeral.jks" --ks-pass pass:testonly --key-pass pass:testonly --out "$RUNNER_TEMP/firetube-emulator.apk" "$RUNNER_TEMP/firetube-aligned.apk"
+          "$buildtools/apksigner" verify "$RUNNER_TEMP/firetube-emulator.apk"
+          cat > "$RUNNER_TEMP/firetube-video.py" <<'TEST'
+          import os, re, subprocess, time, xml.etree.ElementTree as ET
+          from pathlib import Path
+          PKG='com.palmerintech.firetube.drivefavoritescounterspreview'
+          COMPONENT=PKG+'/com.palmerintech.firetube.ui.MainActivity'
+          def adb(*args, binary=False):
+              return subprocess.check_output(['adb',*args],text=not binary,timeout=24,stderr=subprocess.STDOUT)
+          def report(line):
+              print('::notice::'+line,flush=True)
+              with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f: print(line,file=f)
+          def sh(*cmd): return adb('shell',*cmd)
+          def ui():
+              sh('uiautomator','dump','/sdcard/ft-test-ui.xml')
+              payload=adb('exec-out','cat','/sdcard/ft-test-ui.xml')
+              return list(ET.fromstring(payload).iter('node'))
+          def label(node): return (node.get('text','').strip(),node.get('content-desc','').strip())
+          def find(names, deadline=20, contains=False, no_fail=False):
+              if isinstance(names,str): names=[names]
+              end=time.monotonic()+deadline
+              seen=[]
+              while time.monotonic()<end:
+                  try: nodes=ui()
+                  except (ET.ParseError,subprocess.CalledProcessError): continue
+                  seen=[x for node in nodes for x in label(node) if x]
+                  for name in names:
+                      for node in nodes:
+                          match=any((name.casefold() in x.casefold() if contains else name.casefold()==x.casefold()) for x in label(node))
+                          if match and len(re.findall(r'\d+',node.get('bounds','')))==4: return node
+              if not no_fail: raise AssertionError(f'UI not found {names!r}; labels={seen[:45]!r}')
+          def tap(node):
+              x1,y1,x2,y2=map(int,re.findall(r'\d+',node.get('bounds','')))
+              sh('input','tap',str((x1+x2)//2),str((y1+y2)//2))
+          def click(names,**kwargs): tap(find(names,**kwargs))
+          def pick(name):
+              click('Listen to video audio')
+              n=find(name,deadline=7,contains=True,no_fail=True)
+              if n is None:
+                  click(['Show roots','Open navigation drawer','Show root menu','Browse'])
+                  click(['Downloads','Download'])
+                  n=find(name,contains=True)
+              tap(n)
+          def logs(): return adb('logcat','-d','-s','FTVideoCase:I','*:S')
+          def waitmark(text,seconds=25):
+              end=time.monotonic()+seconds
+              while time.monotonic()<end:
+                  if text in logs(): return
+                  time.sleep(1)
+              raise AssertionError('Missing '+text)
+          def active(uid):
+              return any(re.search(r'(?:^|\W)(?:uid[:=]\s*'+uid+r'\b|u/pid:\s*'+uid+r'/\d+\b)',line,re.I)
+                  and re.search(r'\bstarted\b',line,re.I) for line in sh('dumpsys','audio').splitlines())
+          def main():
+              rows=[x for x in adb('devices').splitlines() if '\tdevice' in x]
+              assert len(rows)==1 and re.fullmatch(r'emulator-\d+\tdevice',rows[0]) and sh('getprop','ro.kernel.qemu').strip()=='1'
+              assert f'package:{PKG}' not in sh('pm','list','packages').splitlines()
+              adb('install','-g',str(Path(os.environ['RUNNER_TEMP'])/'firetube-emulator.apk'))
+              uid=re.search(r'\buid:(\d+)',sh('pm','list','packages','-U',PKG)).group(1)
+              sh('am','start','-W','-n',COMPONENT,'-a','android.intent.action.VIEW','-d','firetube-test:video-fixtures')
+              waitmark('fixtures_ready')
+              report('Test build installed on one isolated Android emulator; two generated MP4 controls imported to test Downloads.')
+              click('Library')
+              click('On this device')
+              pick('FT-no-track.mp4')
+              find('Video has no readable audio track')
+              assert 'video_rejected' in logs() and not active(uid)
+              report('PASS negative: chose video-only MP4 via FireTube and Android Files; visible error and no FireTube audio.')
+              pick('FT-audible.mp4')
+              waitmark('tracks audio=true video=false')
+              until=time.monotonic()+18
+              while time.monotonic()<until and not active(uid): time.sleep(1)
+              assert active(uid)
+              assert 'video_queued' in logs() and 'tracks audio=true video=true' not in logs()
+              assert any(PKG in ln for ln in sh('dumpsys','activity','activities').splitlines() if 'mResumedActivity' in ln or 'topResumedActivity' in ln)
+              assert not any(n.get('class','').endswith(('SurfaceView','TextureView','WebView')) for n in ui())
+              png=adb('exec-out','screencap','-p',binary=True)
+              assert png.startswith(b'\x89PNG\r\n\x1a\n')
+              report('PASS positive: chose MP4 via FireTube and Android Files; FireTube selected audio but not video; its UID produced active audio and remained frontmost. No video screen surfaced in UI tree.')
+              report('Scope: debug test only. No account, native Drive network, YouTube streaming, production APK, or handset tested.')
+          try:
+              main()
+          except Exception as e:
+              report(f'NOT VERIFIED: {type(e).__name__}: {str(e)[:1700]}')
+              raise
+          TEST
+      - name: Boot the verified Android image and run FireTube playback cases
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          arch: x86_64
+          target: google_apis_playstore
+          profile: pixel_6
+          emulator-boot-timeout: 600
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -no-boot-anim -camera-back none -camera-front none
+          script: python3 "$RUNNER_TEMP/firetube-video.py"
