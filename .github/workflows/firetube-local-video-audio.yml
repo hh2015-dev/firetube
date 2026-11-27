@@ -376,7 +376,7 @@ jobs:
           def active(uid):
               return any(re.search(r'(?:^|\W)(?:uid[:=]\s*'+uid+r'\b|u/pid:\s*'+uid+r'/\d+\b)',line,re.I)
                   and re.search(r'\bstarted\b',line,re.I) for line in sh('dumpsys','audio').splitlines())
-          def main():
+          def prepare():
               rows=[x for x in adb('devices').splitlines() if '\tdevice' in x]
               assert len(rows)==1 and re.fullmatch(r'emulator-\d+\tdevice',rows[0]) and sh('getprop','ro.kernel.qemu').strip()=='1'
               assert f'package:{PKG}' not in sh('pm','list','packages').splitlines()
@@ -385,32 +385,110 @@ jobs:
               sh('am','start','-W','-n',COMPONENT,'-a','android.intent.action.VIEW','-d','firetube-test:video-fixtures')
               waitmark('fixtures_ready')
               report('Test build installed on one isolated Android emulator; two generated MP4 controls imported to test Downloads.')
-              click('Library')
-              click('On this device')
-              click('Test video without audio')
-              find('Video has no readable audio track')
-              assert 'video_rejected' in logs() and not active(uid)
-              report('PASS negative: chose app-owned video-only MP4 using FireTube’s isolated test UI; visible error and no FireTube audio.')
-              click('Test video with audio')
+              return uid
+          
+          class RouteUnverified(RuntimeError): pass
+          
+          def ensure_app_page():
+              sh('am','start','-W','-n',COMPONENT)
+              if find('Listen to video audio',deadline=6,no_fail=True) is None:
+                  click('Library')
+                  click('On this device')
+          
+          def measure(uid, route, picker, *, use_app_fixture):
+              ensure_app_page()
+              if active(uid):
+                  raise AssertionError('Unexpected audio before negative control')
+              # The log is in this disposable VM. Clear it so a prior route cannot satisfy an assertion.
+              adb('logcat','-c')
+              picker('FT-no-track.mp4' if not use_app_fixture else 'Test video without audio')
+              waitmark('video_rejected',seconds=12)
+              find('Video has no readable audio track',deadline=14)
+              if active(uid):
+                  raise AssertionError('Negative control produced audio')
+              report(f'{route}: verified visible rejection and no audio for the video-only control.')
+              picker('FT-audible.mp4' if not use_app_fixture else 'Test video with audio')
               waitmark('tracks audio=true video=false')
               until=time.monotonic()+18
               while time.monotonic()<until and not active(uid): time.sleep(1)
-              assert active(uid)
-              assert 'video_queued' in logs() and 'tracks audio=true video=true' not in logs()
+              assert active(uid) and 'video_queued' in logs() and 'tracks audio=true video=true' not in logs()
               assert any(PKG in ln for ln in sh('dumpsys','activity','activities').splitlines() if 'mResumedActivity' in ln or 'topResumedActivity' in ln)
               assert not any(n.get('class','').endswith(('SurfaceView','TextureView','WebView')) for n in ui())
               png=adb('exec-out','screencap','-p',binary=True)
               assert png.startswith(b'\x89PNG\r\n\x1a\n')
-              report('PASS positive: chose app-owned MP4 using FireTube’s isolated test UI; FireTube selected audio but not video; its UID produced active audio and remained frontmost. No video screen surfaced in UI tree.')
-              report('Scope: debug test only. No account, Android Files grants, native Drive network, YouTube streaming, production APK, or handset tested.')
-          try:
-              main()
-          except Exception as e:
-              print(logs()[-5000:],flush=True)
-              report(f'NOT VERIFIED: {type(e).__name__}: {str(e)[:1700]}')
-              raise
+              report(f'{route}: verified UID audio output, audio track only, FireTube foreground and no video view in observed UI.')
+          
+          def primary(uid):
+              try:
+                  measure(uid,'Android Files path',pick,use_app_fixture=False)
+              except (AssertionError, subprocess.CalledProcessError, subprocess.TimeoutExpired, ET.ParseError) as err:
+                  raise RouteUnverified(f'{type(err).__name__}: {str(err)[:370]}') from err
+          
+          def recover(uid):
+              # Bring FireTube to the front without force-stopping it or altering the Files provider.
+              # This test path accesses only the two synthetic app-owned test inputs.
+              ensure_app_page()
+              if active(uid):
+                  raise AssertionError('A previous route is playing audio; refusing contaminated evidence')
+              measure(uid,'Independent app-owned fixture path',click,use_app_fixture=True)
+          
+          def supervise(primary, recover, report):
+              report('CONTROLLER: starting primary route.')
+              try:
+                  primary()
+              except RouteUnverified as err:
+                  report(f'CONTROLLER: primary route NOT VERIFIED ({err}); starting distinct fallback immediately in the same run.')
+              else:
+                  report('CONTROLLER: VERIFIED_ANDROID_FILES route. No fallback needed.')
+                  return 'VERIFIED_ANDROID_FILES'
+              recover()
+              report('CONTROLLER: VERIFIED_FIXTURE_ONLY. Android Files route remains unverified; this is not YouTube verification.')
+              return 'VERIFIED_FIXTURE_ONLY'
+          
+          def self_test():
+              calls=[]
+              def saw(k): calls.append(k)
+              def unavailable():
+                  saw('primary')
+                  raise RouteUnverified('simulated unavailable UI')
+              def hard_stop():
+                  saw('primary')
+                  raise PermissionError('simulated infrastructure or access guard')
+              assert supervise(lambda:saw('primary'),lambda:saw('fallback'),lambda _:None)=='VERIFIED_ANDROID_FILES'
+              assert calls==['primary']
+              calls.clear()
+              assert supervise(unavailable,lambda:saw('fallback'),lambda _:None)=='VERIFIED_FIXTURE_ONLY'
+              assert calls==['primary','fallback']
+              calls.clear()
+              try: supervise(hard_stop,lambda:saw('fallback'),lambda _:None)
+              except PermissionError: pass
+              else: raise AssertionError('Access guard must never run a fallback')
+              assert calls==['primary']
+              calls.clear()
+              def failed_fallback():
+                  saw('fallback')
+                  raise AssertionError('failed proof')
+              try: supervise(unavailable,failed_fallback,lambda _:None)
+              except AssertionError as err: assert str(err)=='failed proof'
+              else: raise AssertionError('Cannot mark a failed fallback verified')
+              assert calls==['primary','fallback']
+              print('Controller unit checks: 4/4 pass.')
+          
+          if __name__=='__main__':
+              import sys
+              if sys.argv[1:]==['--self-test']:
+                  self_test()
+              else:
+                  try:
+                      uid=prepare()
+                      supervise(lambda:primary(uid),lambda:recover(uid),report)
+                      report('Scope: debug test only; no YouTube, live Drive, account, production publishing or handset test.')
+                  except Exception as err:
+                      report(f'CONTROLLER: NOT VERIFIED ({type(err).__name__}: {str(err)[:500]}).')
+                      raise
           TEST
           python3 -m py_compile "$RUNNER_TEMP/firetube-video.py"
+          python3 "$RUNNER_TEMP/firetube-video.py" --self-test
       - name: Boot the verified Android image and run FireTube playback cases
         uses: reactivecircus/android-emulator-runner@v2
         with:
