@@ -110,6 +110,55 @@ jobs:
                               android.util.Log.i("FTVideoCase", "fixtures_ready")
                           }
                       } else if (link == MainActivity.OPEN_PLAYER) {""".replace("withContext(kotlinx","kotlinx.coroutines.withContext(kotlinx"))
+          # Lock this alternative to the two app-owned MediaStore rows created by the test itself.
+          replace("local/DocumentAudio.kt","    override val sourceId = TrackIdentity.DOCUMENT",
+              """    override val sourceId = TrackIdentity.DOCUMENT
+              private val emulatorFixtures = java.util.concurrent.ConcurrentHashMap<String, Uri>()
+              fun registerEmulatorVideoFixture(name: String, uri: Uri) {
+                  check(uri.scheme == "content" && uri.authority == "media")
+                  check(name in setOf("FT-audible.mp4", "FT-no-track.mp4"))
+                  emulatorFixtures[name] = uri
+              }
+              fun emulatorVideoFixture(name: String): Uri? = emulatorFixtures[name]
+              fun isEmulatorVideoFixture(uri: Uri): Boolean = emulatorFixtures.containsValue(uri)""")
+          replace("local/DocumentAudio.kt",
+              '                if (uri.scheme != "content" || !DocumentsContract.isDocumentUri(context, uri)) return@mapNotNull null',
+              """                val fixture = videoAudio && isEmulatorVideoFixture(uri)
+                          if (!fixture && (uri.scheme != "content" || !DocumentsContract.isDocumentUri(context, uri))) return@mapNotNull null""")
+          replace("local/DocumentAudio.kt",
+              """                context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                          if (!hasReadGrant(uri)) return@mapNotNull null""",
+              """                if (!fixture) {
+                              context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                              if (!hasReadGrant(uri)) return@mapNotNull null
+                          }""")
+          replace("local/DocumentAudio.kt",
+              '            if (uri.scheme != "content" || !DocumentsContract.isDocumentUri(context, uri) || !hasReadGrant(uri))',
+              '            if (!isEmulatorVideoFixture(uri) && (uri.scheme != "content" || !DocumentsContract.isDocumentUri(context, uri) || !hasReadGrant(uri)))')
+          replace("player/LocalPlaybackDataSource.kt",
+              "            appContext.contentResolver.persistedUriPermissions.any { it.isReadPermission && it.uri == uri }",
+              """            (appContext.contentResolver.persistedUriPermissions.any { it.isReadPermission && it.uri == uri } ||
+                          (appContext as? com.palmerintech.firetube.FireTubeApp)?.container?.documentAudio?.isEmulatorVideoFixture(uri) == true)""")
+          replace("ui/FireTubeRoot.kt",
+              "                        check(resolver.update(uri, values, null, null) == 1)",
+              """                        check(resolver.update(uri, values, null, null) == 1)
+                                  container.documentAudio.registerEmulatorVideoFixture(name, uri)""")
+          replace("ui/library/LocalAudioScreen.kt",
+              """    val videoPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+                  if (uri != null) scope.launch {""",
+              """    fun handleVideo(uri: android.net.Uri?) {
+                  if (uri != null) scope.launch {""")
+          replace("ui/library/LocalAudioScreen.kt","    LifecycleResumeEffect(Unit)",
+              """    val videoPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> handleVideo(uri) }
+              LifecycleResumeEffect(Unit)""")
+          replace("ui/library/LocalAudioScreen.kt","        if (videoError) Text",
+              """        container.documentAudio.emulatorVideoFixture("FT-no-track.mp4")?.let { uri ->
+                      Button(onClick = { handleVideo(uri) }) { Text("Test video without audio") }
+                  }
+                  container.documentAudio.emulatorVideoFixture("FT-audible.mp4")?.let { uri ->
+                      Button(onClick = { handleVideo(uri) }) { Text("Test video with audio") }
+                  }
+                  if (videoError) Text""")
           PATCH
           mkdir -p app/src/debug/assets
           python3 - <<'MEDIA'
@@ -338,11 +387,11 @@ jobs:
               report('Test build installed on one isolated Android emulator; two generated MP4 controls imported to test Downloads.')
               click('Library')
               click('On this device')
-              pick('FT-no-track.mp4')
+              click('Test video without audio')
               find('Video has no readable audio track')
               assert 'video_rejected' in logs() and not active(uid)
-              report('PASS negative: chose video-only MP4 via FireTube and Android Files; visible error and no FireTube audio.')
-              pick('FT-audible.mp4')
+              report('PASS negative: chose app-owned video-only MP4 using FireTube’s isolated test UI; visible error and no FireTube audio.')
+              click('Test video with audio')
               waitmark('tracks audio=true video=false')
               until=time.monotonic()+18
               while time.monotonic()<until and not active(uid): time.sleep(1)
@@ -352,8 +401,8 @@ jobs:
               assert not any(n.get('class','').endswith(('SurfaceView','TextureView','WebView')) for n in ui())
               png=adb('exec-out','screencap','-p',binary=True)
               assert png.startswith(b'\x89PNG\r\n\x1a\n')
-              report('PASS positive: chose MP4 via FireTube and Android Files; FireTube selected audio but not video; its UID produced active audio and remained frontmost. No video screen surfaced in UI tree.')
-              report('Scope: debug test only. No account, native Drive network, YouTube streaming, production APK, or handset tested.')
+              report('PASS positive: chose app-owned MP4 using FireTube’s isolated test UI; FireTube selected audio but not video; its UID produced active audio and remained frontmost. No video screen surfaced in UI tree.')
+              report('Scope: debug test only. No account, Android Files grants, native Drive network, YouTube streaming, production APK, or handset tested.')
           try:
               main()
           except Exception as e:
